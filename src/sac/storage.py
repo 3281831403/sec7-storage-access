@@ -57,9 +57,11 @@ def _norm_origin(value):
 def site_key(origin):
     """Reduce one origin to its registrable-site key, ignoring the port."""
     normalised = _norm_origin(origin)
-    host = normalised.split("://", 1)[1]
+    host = normalised.split("://", 1)[1].split(":", 1)[0]
     labels = host.split(".")
-    if len(labels) > 2:
+    if len(labels) >= 3 and ".".join(labels[-2:]) in TWO_LEVEL:
+        site = ".".join(labels[-3:])
+    elif len(labels) > 2:
         site = ".".join(labels[-2:])
     else:
         site = host
@@ -88,18 +90,23 @@ def parse_request(raw):
         if field not in REQUEST_PARAMS:
             warnings.append("unknown:" + field)
             continue
+        if field in seen:
+            warnings.append("duplicate:" + field)
+            continue
         seen[field] = value.strip()
     gesture = False
     if "gesture" in seen:
         text = seen["gesture"]
-        if text in ("1", "true", "yes"):
+        if text == "1":
             gesture = True
-        elif text != "0":
+        elif text == "0":
+            gesture = False
+        else:
             warnings.append("gesture-invalid")
     ttl = GRANT_TTL
     if "ttl" in seen:
         text = seen["ttl"]
-        if text.isascii() and text.isdigit():
+        if text.isascii() and text.isdigit() and 1 <= int(text) <= GRANT_TTL:
             ttl = int(text)
         else:
             warnings.append("ttl-invalid")
@@ -159,14 +166,22 @@ def decide(state, request, now):
     top = site_key(parsed["top"])
     embedded = site_key(parsed["embedded"])
     key = top + "|" + embedded
+    untouched = _copy(state)
+    if top == embedded:
+        return {"state": untouched, "allow": False, "codes": ["same-site"], "key": key}
+    if not parsed["gesture"]:
+        return {"state": untouched, "allow": False, "codes": ["gesture-required"], "key": key}
+    existing = state["grants"].get(key)
+    if existing is not None and not _is_stale(existing["expires_at"], now):
+        return {"state": untouched, "allow": True, "codes": ["existing-grant"], "key": key}
     active = [
         row
         for row in state["grants"].values()
         if row["top"] == top and not _is_stale(row["expires_at"], now)
     ]
-    if len(active) > MAX_GRANTS:
-        return {"state": _copy(state), "allow": False, "codes": ["grant-limit"], "key": key}
-    new = _copy(state)
+    if len(active) >= MAX_GRANTS:
+        return {"state": untouched, "allow": False, "codes": ["grant-limit"], "key": key}
+    new = untouched
     new["grants"][key] = {
         "expires_at": now + parsed["ttl"],
         "granted_at": now,
@@ -180,7 +195,7 @@ def revoke(state, key):
     """Remove one grant; revoking an unknown key is a silent no-op."""
     _check_state(state)
     if key not in state["grants"]:
-        return {"state": _copy(state), "codes": ["unknown-grant"]}
+        return {"state": _copy(state), "codes": []}
     new = _copy(state)
     del new["grants"][key]
     return {"state": new, "codes": []}
